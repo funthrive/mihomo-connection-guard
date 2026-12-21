@@ -1,0 +1,32 @@
+# Merge into your profile. Supply your own secret, Select and cncidr.
+mode: rule
+external-controller: 127.0.0.1:9090
+find-process-mode: always
+log-level: info
+tun:
+  enable: true
+proxy-groups:
+  - name: ASK-UNKNOWN
+    type: select
+    proxies: [REJECT]
+rule-providers:
+  user-direct:
+    type: file
+    behavior: classical
+    path: ./ruleset/user-direct.yaml
+  user-proxy:
+    type: file
+    behavior: classical
+    path: ./ruleset/user-proxy.yaml
+  app-exempt:
+    type: file
+    behavior: classical
+    path: ./ruleset/app-exempt.yaml
+rules:
+  # Keep mandatory blocks above these grants.
+  - RULE-SET,user-direct,DIRECT
+  - RULE-SET,user-proxy,Select
+  # Place ordinary routing rules here.
+  - AND,((RULE-SET,app-exempt),(RULE-SET,cncidr)),DIRECT
+  - RULE-SET,app-exempt,Select
+  - MATCH,ASK-UNKNOWN

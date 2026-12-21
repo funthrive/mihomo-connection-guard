@@ -1,0 +1,3 @@
+#include "resources.h"
+CG_ICON_APP ICON "../assets/connection-guard.ico"
+1 24 "app.manifest"

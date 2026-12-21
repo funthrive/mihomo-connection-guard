@@ -1,0 +1,8 @@
+build*/
+*.exe
+*.o
+*.json
+*.log
+__pycache__/
+config.yaml
+ruleset/
