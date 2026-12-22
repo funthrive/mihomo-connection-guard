@@ -30,10 +30,11 @@ static int inspect_config(bool core,bool route){
 int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR command,int show){
     (void)instance;(void)previous;(void)command;(void)show;
     int argc=0;wchar_t **argv=CommandLineToArgvW(GetCommandLineW(),&argc);if(!argv)return 2;
-    wchar_t *root=NULL,*resume=NULL;bool visible=false,inspect=false,core=false,route=false,inspect_ui=false;char *fingerprint=NULL;int result=2;
+    wchar_t *root=NULL,*resume=NULL;bool monitor=false,visible=false,inspect=false,core=false,route=false,inspect_ui=false;char *fingerprint=NULL;int result=2;
     for(int i=1;i<argc;i++){
         if(!wcscmp(argv[i],L"--runtime")&&i+1<argc)root=argv[++i];
         else if(!wcscmp(argv[i],L"--resume")&&i+1<argc)resume=argv[++i];
+        else if(!wcscmp(argv[i],L"--monitor"))monitor=true;
         else if(!wcscmp(argv[i],L"--show"))visible=true;
         else if(!wcscmp(argv[i],L"--inspect-config"))inspect=true;
         else if(!wcscmp(argv[i],L"--inspect-route")){inspect=true;route=true;}
@@ -41,6 +42,12 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR command,int sho
         else if(!wcscmp(argv[i],L"--inspect-core")){inspect=true;core=true;}
         else if(!wcscmp(argv[i],L"--fingerprint")&&i+1<argc)fingerprint=cg_utf8(argv[++i]);
         else goto done;
+    }
+    if(monitor){
+        if(argc!=2)goto done;
+        Guard *observer=calloc(1,sizeof *observer);if(!observer)goto done;
+        if(cg_monitor_init(observer))result=cg_ui(observer,true);
+        cg_backend_destroy(observer);cg_ring_reset();free(observer);goto done;
     }
     if(inspect){result=inspect_config(core,route);goto done;}
     if(inspect_ui){J *r=cg_ui_inspect();output(r);result=jb(r,"valid")?0:1;cJSON_Delete(r);goto done;}

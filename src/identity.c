@@ -34,6 +34,7 @@ static char *live_socket_path(J *event,bool *owner_seen){
     DWORD ids[32];unsigned count=0;bool overflow=false;
     for(int family_i=0;family_i<2;family_i++){
         ULONG family=family_i?AF_INET6:AF_INET,size=0;DWORD r;
+        unsigned char source_bytes[16];if(InetPtonA(family,source,source_bytes)!=1)continue;
         if(!strcmp(network,"TCP"))r=GetExtendedTcpTable(NULL,&size,FALSE,family,TCP_TABLE_OWNER_PID_ALL,0);
         else r=GetExtendedUdpTable(NULL,&size,FALSE,family,UDP_TABLE_OWNER_PID,0);
         if(r!=ERROR_INSUFFICIENT_BUFFER||size>16u*1024u*1024u)continue;
@@ -51,7 +52,7 @@ static char *live_socket_path(J *event,bool *owner_seen){
                 else {MIB_UDP6ROW_OWNER_PID *row=&((MIB_UDP6TABLE_OWNER_PID *)table)->table[i];local=row->dwLocalPort;pid=row->dwOwningPid;memcpy(local_ip,row->ucLocalAddr,16);}
                 if(ntohs((u_short)local)!=port||!pid||(tcp&&remote_port!=destination_port))continue;
                 unsigned char expected[16],zero[16]={0};size_t ip_size=family==AF_INET?4:16;
-                if(InetPtonA(family,source,expected)!=1)continue;
+                memcpy(expected,source_bytes,ip_size);
                 /* A wildcard UDP bind can own this source address. Collect all
                    matching binds; differing executable owners remain ambiguous. */
                 if(memcmp(expected,local_ip,ip_size)&&(tcp||memcmp(zero,local_ip,ip_size)))continue;
@@ -81,7 +82,7 @@ char *cg_socket_path(J *event){bool found;return live_socket_path(event,&found);
 /* ---------- owner ring: recover ownership of fast-dying connections ----------
  * Rejected connections often close before the core log line arrives, so the
  * live socket table no longer has the tuple. The backend samples the same
- * owner tables every 250ms into this bounded ring; a log-time miss falls back
+ * owner tables on its 250–500 ms loop into this bounded ring; a log-time miss falls back
  * to the most recent sample of that exact tuple. This is still tuple evidence
  * sampled while the socket existed, never a name-based guess. */
 typedef struct {DWORD pid;uint64_t created,last_use;char *path;} PidOwner;
@@ -224,19 +225,43 @@ static void read_tcp_owner(const void *table,ULONG family,DWORD i,RingEntry *e){
         memcpy(e->src,row->ucLocalAddr,16);memcpy(e->dst,row->ucRemoteAddr,16);
     }
 }
-void cg_sample_owners(void){
+/* One Windows snapshot can feed the existing owner ring and a read-only
+   presentation. No DNS resolution, network requests or disk writes. */
+typedef struct {DWORD pid;unsigned index;uint64_t created;} ProcessSample;
+static void display_socket(J *view,const RingEntry *e,unsigned state,const char *path){
+    char src[80]={0},dst[80]={0},key[256];bool tcp=e->network=='T';
+    if(!InetNtopA(e->family,(void *)e->src,src,sizeof src))return;
+    if(tcp&&!InetNtopA(e->family,(void *)e->dst,dst,sizeof dst))return;
+    snprintf(key,sizeof key,"%c|%lu|%llu|%s|%u|%s|%u",e->network,(unsigned long)e->pid,
+        (unsigned long long)e->created,src,e->sport,dst,e->dport);
+    char id[65];if(!cg_sha256(key,strlen(key),id))return;
+    J *r=cJSON_CreateObject();jstr(r,"id",id);jstr(r,"network",tcp?"TCP":"UDP");
+    jstr(r,"process_path",path);jstr(r,"process",path&&*path?cg_basename(path):"");
+    jnum(r,"pid",e->pid);jstr(r,"source_ip",src);jnum(r,"source_port",e->sport);
+    if(tcp){jnum(r,"tcp_state",state);jstr(r,"host",dst);jnum(r,"port",e->dport);}
+    cJSON_AddItemToArray(jg(view,"items"),r);
+}
+
+static void sample_windows(J *view,bool retain){
+    unsigned displayed=0,skipped=0,failed=0;
+
     for(int net_i=0;net_i<2;net_i++){
         bool tcp=net_i==0;
         for(int fam_i=0;fam_i<2;fam_i++){
             ULONG family=fam_i?AF_INET6:AF_INET,size=0;DWORD r;
             if(tcp) r=GetExtendedTcpTable(NULL,&size,FALSE,family,TCP_TABLE_OWNER_PID_ALL,0);
             else r=GetExtendedUdpTable(NULL,&size,FALSE,family,UDP_TABLE_OWNER_PID,0);
-            if(r!=ERROR_INSUFFICIENT_BUFFER||size>16u*1024u*1024u) continue;
-            void *table=malloc(size);if(!table) continue;
+            if(r!=ERROR_INSUFFICIENT_BUFFER||size>16u*1024u*1024u){failed++;continue;}
+            size+=4096;
+            void *table=malloc(size);if(!table){failed++;continue;}
             double sampled=cg_now();
             if(tcp) r=GetExtendedTcpTable(table,&size,FALSE,family,TCP_TABLE_OWNER_PID_ALL,0);
             else r=GetExtendedUdpTable(table,&size,FALSE,family,UDP_TABLE_OWNER_PID,0);
+            if(r!=NO_ERROR)failed++;
             if(r==NO_ERROR){
+                /* A PID is resolved once per table, never reused across
+                   snapshots. Ring readers verify PID and creation time again. */
+                ProcessSample cache[256]={0};
                 double finished=cg_now();
                 DWORD rows=*(DWORD*)table;
                 size_t row_size=tcp?(family==AF_INET?sizeof(MIB_TCPROW_OWNER_PID):sizeof(MIB_TCP6ROW_OWNER_PID))
@@ -254,18 +279,41 @@ void cg_sample_owners(void){
                             e.sport=ntohs((u_short)row->dwLocalPort);e.pid=row->dwOwningPid;memcpy(e.src,row->ucLocalAddr,16);
                         }
                         if(!e.pid||(tcp&&!e.dport))continue;
+                        if(!e.sport)continue;
+                        ProcessSample *cached=&cache[e.pid%256];
                         e.seen=sampled;
-                        if(!pid_owner(&e))e.owner=PIDMAP_SIZE;
-                        e.seen=finished;
-                        ring_put(&e);
+                        if(cached->pid!=e.pid){
+                            bool ok=pid_owner(&e);
+                            *cached=(ProcessSample){e.pid,ok?e.owner:PIDMAP_SIZE,e.created};
+                        }
+                        e.owner=cached->index;e.created=cached->created;e.seen=finished;
+                        if(retain)ring_put(&e);
+                        if(view){
+                            if(displayed>=CG_MAX_SOCKETS){skipped++;continue;}
+                            unsigned state=0;
+                            if(tcp)state=family==AF_INET?((MIB_TCPTABLE_OWNER_PID *)table)->table[i].dwState:
+                                ((MIB_TCP6TABLE_OWNER_PID *)table)->table[i].dwState;
+                            char *path=NULL;
+                            AcquireSRWLockShared(&ring_lock);
+                            if(e.owner<PIDMAP_SIZE&&pidmap[e.owner].pid==e.pid&&pidmap[e.owner].created==e.created&&pidmap[e.owner].path)
+                                path=_strdup(pidmap[e.owner].path);
+                            ReleaseSRWLockShared(&ring_lock);
+                            display_socket(view,&e,state,path);free(path);displayed++;
+                        }
                     }
                 }
             }
             free(table);
         }
     }
+    if(view){jnum(view,"more",skipped);jnum(view,"failed",failed);}
 }
-
+void cg_sample_owners(void){sample_windows(NULL,true);}
+J *cg_windows_connections(void){
+    J *view=cJSON_CreateObject();jput(view,"items",cJSON_CreateArray());
+    sample_windows(view,false);
+    return view;
+}
 /* A single, short-lived retry sampler. Only the address family, local source
    address and remote port from the existing block are inspected. The log
    still has to supply the new source port and actual blocked destination. */
@@ -274,7 +322,7 @@ typedef struct {
     DWORD pid;HANDLE handle;uint64_t created;unsigned owner,last_pass;bool alive;
 } ProbePid;
 typedef struct {
-    HANDLE stop,timer;ULONGLONG deadline;
+    HANDLE stop,timer;ULONGLONG deadline;bool automatic;
     ULONG family;unsigned char source[16];unsigned port;
     void *table;DWORD capacity;unsigned pass,pid_count;ProbePid pids[PROBE_MAX_PIDS];
 } OwnerProbe;
@@ -358,9 +406,15 @@ bool cg_prepare_owner_probe(const char *source_ip,unsigned port,unsigned seconds
     if(!memcmp(source,zero,sizeof source))return false;
     bool ready=false;
     AcquireSRWLockExclusive(&probe_lock);
+    if(active_probe&&seconds>1&&active_probe->automatic){
+        /* A manual retry or the existing tool may preempt an opportunistic burst. */
+        SetEvent(active_probe->stop);
+        while(active_probe&&active_probe->automatic)
+            SleepConditionVariableSRW(&probe_done,&probe_lock,INFINITE,0);
+    }
     if(active_probe||probe_stop_waiters)goto done;
     OwnerProbe *probe=calloc(1,sizeof *probe);if(!probe)goto done;
-    memcpy(probe->source,source,sizeof source);probe->family=family;probe->port=port;
+    memcpy(probe->source,source,sizeof source);probe->family=family;probe->port=port;probe->automatic=seconds==1;
     probe->stop=CreateEventW(NULL,TRUE,FALSE,NULL);
     probe->timer=CreateWaitableTimerExW(NULL,NULL,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,SYNCHRONIZE|TIMER_MODIFY_STATE);
     LARGE_INTEGER due;due.QuadPart=-PROBE_INTERVAL_MS*10000LL;
@@ -395,15 +449,16 @@ void cg_capture_event(J *event){
     cJSON_DeleteItemFromObjectCaseSensitive(event,"capture_pid");
     cJSON_DeleteItemFromObjectCaseSensitive(event,"capture_pid_count");
     cJSON_DeleteItemFromObjectCaseSensitive(event,"capture_process_created_filetime");
+    cJSON_DeleteItemFromObjectCaseSensitive(event,"owner_issue");
     bool live_owner=false;char *path=live_socket_path(event,&live_owner);const char *name=js(event,"process");
-    if(path&&*name&&_stricmp(cg_basename(path),cg_basename(name))){free(path);path=NULL;}
+    if(path&&*name&&!cg_same_path(cg_basename(path),cg_basename(name))){free(path);path=NULL;jstr(event,"owner_issue","name_mismatch");}
     const char *evidence="socket_tuple_at_log_receipt";
     bool from_ring=false;uint64_t created=0;DWORD pid=0;
     if(!path&&!live_owner){
         /* Socket already gone at log time: fall back to the most recent sample
          * of this exact tuple. Same basename cross-check applies. */
         path=ring_lookup(event,&created,&pid);
-        if(path&&*name&&_stricmp(cg_basename(path),cg_basename(name))){free(path);path=NULL;}
+        if(path&&*name&&!cg_same_path(cg_basename(path),cg_basename(name))){free(path);path=NULL;jstr(event,"owner_issue","name_mismatch");}
         if(path){evidence="socket_tuple_recent_history";from_ring=true;}
     }
     if(path){
@@ -415,7 +470,10 @@ void cg_capture_event(J *event){
         }
         free(path);
     }
-    else{jstr(event,"process_path","");jstr(event,"process_evidence","socket_gone_or_owner_ambiguous");}
+    else{
+        jstr(event,"process_path","");jstr(event,"process_evidence","socket_gone_or_owner_ambiguous");
+        if(!*js(event,"owner_issue"))jstr(event,"owner_issue",live_owner?"no_unique_readable_owner":"no_recent_socket");
+    }
     jnum(event,"captured_at",cg_now());
 }
 static J *file_stamp(HANDLE h){
@@ -572,7 +630,11 @@ J *cg_fingerprint(const char *path){
     J *result=NULL;if(h!=INVALID_HANDLE_VALUE){J *stamp=file_stamp(h);if(stamp)result=fingerprint_open(h,w,stamp);CloseHandle(h);}free(w);return result;
 }
 bool cg_path_identity_matches(const J *expected,const char *old_path,const J *actual,const char *new_path){
-    if(!expected||!actual||!hex_id(js(expected,"sha256"),64)||!hex_id(js(actual,"sha256"),64))return false;
+    if(!expected||!actual)return false;
+    const char *expected_hash=js(expected,"sha256"),*actual_hash=js(actual,"sha256");
+    if(strcmp(expected_hash,actual_hash)&&
+       (strcmp(js(expected,"kind"),"signed_product")||strcmp(js(actual,"kind"),"signed_product")))return false;
+    if(!hex_id(expected_hash,64)||!hex_id(actual_hash,64))return false;
     if(!strcmp(js(expected,"sha256"),js(actual,"sha256")))return true;
     if(strcmp(js(expected,"kind"),"signed_product")||strcmp(js(actual,"kind"),"signed_product")||
        !jb(expected,"signature_verified")||!jb(actual,"signature_verified"))return false;
@@ -590,17 +652,71 @@ bool cg_path_identity_matches(const J *expected,const char *old_path,const J *ac
     return (*eb&&*ab&&cg_same_path(eb,ab))||(!*eb&&!*ab&&jn(expected,"version",1)<2&&jn(actual,"version",1)<2);
 }
 bool cg_identity_matches(const J *expected,const J *actual){return cg_path_identity_matches(expected,NULL,actual,NULL);}
+/* A cheap negative screen only. It cannot grant a permission. Bytes and
+   signatures are still checked by cg_identity and verified_paths. A byte
+   identical copy must have the same size. A re-signed product must have
+   the same original file name (or image basename) and product. */
+bool cg_discovery_needed(Guard *g,const J *entry){
+    const char *path=js(entry,"process_path"),*name=cg_basename(path);
+    if(!*name)return false;
+    if(InterlockedCompareExchange(&g->show_apps,0,0))return true;
+    for(J *r=g->pending?g->pending->child:NULL;r;r=r->next)
+        if(cg_same_path(name,js(r,"process"))||cg_same_path(path,js(r,"process_path")))return true;
+    bool check_size=false,check_original=false;
+    for(J *e=g->leases?g->leases->child:NULL;e;e=e->next){
+        const char *base=js(e,"process_path");
+        if(!*base)continue;
+        if(cg_same_path(name,cg_basename(base)))return true;
+        if(strcmp(js(e,"scope"),"application"))continue;
+        J *fp=jg(e,"application_identity");
+        if(!fp)continue;
+        if(!*js(jg(fp,"file"),"size"))return true;
+        check_size=true;
+        if(!strcmp(js(fp,"kind"),"signed_product")){
+            if(*js(fp,"original_filename"))check_original=true;
+            else if(cg_same_path(name,js(fp,"image_basename")))return true;
+        }
+    }
+    if(!check_size)return false;
+    wchar_t *w=cg_wide(path);if(!w)return true;
+    WIN32_FILE_ATTRIBUTE_DATA attr;
+    if(!GetFileAttributesExW(w,GetFileExInfoStandard,&attr)){free(w);return true;}
+    char size[48];snprintf(size,sizeof size,"%llu",(unsigned long long)(((uint64_t)attr.nFileSizeHigh<<32)|attr.nFileSizeLow));
+    char *original=NULL;
+    if(check_original){
+        DWORD unused=0,n=GetFileVersionInfoSizeW(w,&unused);
+        if(n&&n<=1024u*1024u){
+            void *buf=malloc(n);
+            if(buf&&GetFileVersionInfoW(w,0,n,buf))original=version_string(buf,L"OriginalFilename");
+            free(buf);
+        }
+        if(!original){free(w);return true;}
+    }
+    free(w);
+    bool possible=false;
+    for(J *e=g->leases?g->leases->child:NULL;e;e=e->next){
+        if(strcmp(js(e,"scope"),"application"))continue;
+        J *fp=jg(e,"application_identity");
+        if(!strcmp(size,js(jg(fp,"file"),"size"))||
+           (original&&*original&&cg_same_path(original,js(fp,"original_filename")))){
+            possible=true;break;
+        }
+    }
+    free(original);return possible;
+}
 static J *catalog_entry(Guard *g,const char *path){for(J *v=g->catalog->child;v;v=v->next)if(cg_same_path(js(v,"process_path"),path))return v;return NULL;}
 static bool catalog_protected(Guard *g,const J *entry,double now){
     const char *path=js(entry,"process_path");
     if(jb(entry,"running"))return true;
     for(J *row=g->pending?g->pending->child:NULL;row;row=row->next)
-        if(cg_same_path(path,js(row,"process_path"))&&now-jn(row,"last_seen",0)<=7*86400)return true;
+        if(now-jn(row,"last_seen",0)<=7*86400&&
+           (cg_same_path(path,js(row,"process_path"))||
+            (!*js(row,"process_path")&&!jb(entry,"missing")&&cg_same_path(cg_basename(path),js(row,"process")))))return true;
     for(J *lease=g->leases?g->leases->child:NULL;lease;lease=lease->next){
         if(cg_deadline(lease)<=now)continue;
         if(cg_same_path(path,js(lease,"process_path")))return true;
-        if(strcmp(js(lease,"scope"),"application"))continue;
-        if(cg_path_identity_matches(jg(entry,"fingerprint"),path,jg(lease,"application_identity"),js(lease,"process_path")))return true;
+        if(!strcmp(js(lease,"scope"),"application")&&
+           cg_path_identity_matches(jg(entry,"fingerprint"),path,jg(lease,"application_identity"),js(lease,"process_path")))return true;
         J *paths=jg(lease,"materialized_paths");
         for(J *p=paths?paths->child:NULL;p;p=p->next)
             if(cJSON_IsString(p)&&cg_same_path(path,p->valuestring))return true;
@@ -611,11 +727,12 @@ static bool catalog_protected(Guard *g,const J *entry,double now){
 J *cg_catalog_admit(Guard *g,const char *path,bool discovery){
     J *victim=NULL;double now=cg_now();
     if(cJSON_GetArraySize(g->catalog)>=CG_MAX_APPS){
-        double oldest=DBL_MAX;
+        double oldest=DBL_MAX;int best=4;
         for(J *e=g->catalog->child;e;e=e->next){
             double seen=jn(e,"last_observed",0);
-            if(seen>=oldest||(discovery&&seen>now-60)||catalog_protected(g,e,now))continue;
-            victim=e;oldest=seen;if(seen<=0)break;
+            int rank=jb(e,"missing")?0:!jg(e,"fingerprint")&&!jb(e,"tracking_review")?1:2;
+            if(rank>best||(rank==best&&seen>=oldest)||(discovery&&seen>now-60)||catalog_protected(g,e,now))continue;
+            victim=e;oldest=seen;best=rank;if(rank==0&&seen<=0)break;
         }
         if(!victim)return NULL;
     }
@@ -651,6 +768,7 @@ J *cg_identity(Guard *g,const char *path,bool force){
             jstr(entry,"last_verified_sha256",js(fresh,"sha256"));jput(entry,"fingerprint",fresh);result=fresh;g->state_dirty|=CG_DIRTY_CATALOG;}else if(previous){cJSON_DeleteItemFromObjectCaseSensitive(entry,"fingerprint");g->state_dirty|=CG_DIRTY_CATALOG;}}
         CloseHandle(h);
     }else if(jg(entry,"fingerprint")){cJSON_DeleteItemFromObjectCaseSensitive(entry,"fingerprint");g->state_dirty|=CG_DIRTY_CATALOG;}
+    if(result)cJSON_DeleteItemFromObjectCaseSensitive(entry,"missing");
     free(w);if(!cJSON_IsBool(jg(entry,"available"))||jb(entry,"available")!=(result!=NULL)){jbool(entry,"available",result!=NULL);g->state_dirty|=CG_DIRTY_CATALOG;}return result;
 }
 void cg_refresh_catalog_file(Guard *g,J *entry){

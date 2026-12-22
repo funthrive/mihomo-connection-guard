@@ -91,7 +91,10 @@ bool cg_lease_valid(const J *e,bool persistent_only){
 }
 static void add_unique(J *a,const char *s){for(J *v=a->child;v;v=v->next)if(!strcmp(v->valuestring,s))return;cJSON_AddItemToArray(a,cJSON_CreateString(s));}
 typedef struct {const char *path;J *identity;bool owned;} IdentityProbe;
-typedef struct {IdentityProbe items[CG_MAX_LEASES+CG_MAX_APPS];unsigned used;} RulePass;
+typedef struct {
+    IdentityProbe items[CG_MAX_LEASES+CG_MAX_APPS];unsigned used;
+    J *verified[CG_MAX_APPS];unsigned count;
+} RulePass;
 static J *pass_identity(Guard *g,RulePass *pass,const char *path){
     /* Reuse only within this synchronous rule build, never across publications
        or a grant decision. Null results are cached too, without guessing owners. */
@@ -123,7 +126,8 @@ static J *verified_paths(Guard *g,RulePass *pass,const J *leases,const J *lease,
     J *paths=cJSON_CreateArray(),*actual=pass_identity(g,pass,original);
     if(actual&&(!expected||cg_path_identity_matches(expected,original,actual,original)))add_unique(paths,original);
     char *installation=whole_app?NULL:cg_installation_key(original);
-    for(J *app=g->catalog->child;expected&&app;app=app->next){
+    for(unsigned i=0;expected&&i<pass->count;i++){
+        J *app=pass->verified[i];
         const char *candidate=js(app,"process_path");
         if(cg_same_path(original,candidate)||!cg_path_identity_matches(expected,original,jg(app,"fingerprint"),candidate))continue;
         if(!whole_app){
@@ -139,7 +143,11 @@ static J *verified_paths(Guard *g,RulePass *pass,const J *leases,const J *lease,
     free(installation);return paths;
 }
 J *cg_rules(Guard *g,const J *leases,double now){
-    RulePass pass;pass.used=0;g->rule_builds++;
+    RulePass pass;pass.used=pass.count=0;g->rule_builds++;
+    /* Keep references only to catalog rows, never to replaceable fingerprints.
+       The rule pass does not admit or evict rows. */
+    for(J *app=g->catalog?g->catalog->child:NULL;app&&pass.count<CG_MAX_APPS;app=app->next)
+        if(jg(app,"fingerprint"))pass.verified[pass.count++]=app;
     J *result=cJSON_CreateArray();for(int i=0;i<3;i++)cJSON_AddItemToArray(result,cJSON_CreateArray());
     for(const J *e=leases?leases->child:NULL;e;e=e->next){
         if(cg_deadline(e)<=now||!cg_lease_valid(e,false))continue;

@@ -20,11 +20,12 @@
 
 bool cg_suffix_allowed(const char *host,const char *suffix);
 bool cg_host_matches(const cJSON *,const char *);
-#define CG_VERSION "1.2.3-c"
+#define CG_VERSION "1.4.0-c"
 #define CG_PATH 32768
 #define CG_MAX_JSON (4u*1024u*1024u)
 #define CG_MAX_LEASES 500
 #define CG_MAX_HISTORY 100
+#define CG_MAX_SOCKETS 1024
 #define CG_MAX_APPS 512
 #define CG_FOREVER 253402300799.0
 #define CG_CHANGED (WM_APP+41)
@@ -62,7 +63,12 @@ struct Guard {
     J *last_application_result,*last_command_result,*user_command_result,*ui_status;
     ViewCache view;
     Publication publication;
-    volatile LONG log_connected,ui_ready,ui_route_visible;
+    volatile LONG log_connected,ui_ready,ui_route_visible,show_sockets,show_apps;
+    bool monitor_only;
+    J *socket_view;uint64_t socket_revision;
+    ULONGLONG last_socket_view,probe_after;
+    unsigned hint_probes,cold_cursor,discovery_cursor;
+    uint64_t discovery_checks,discovery_hashes;
     void *websocket,*http_session,*http_connection; HWND window;
     char instance[33],revision[65],error[160],agent_error[160];
     uint64_t created_filetime; DWORD pid;
@@ -130,12 +136,23 @@ bool cg_identity_matches(const J *,const J *);
 bool cg_path_identity_matches(const J *expected,const char *expected_path,const J *actual,const char *actual_path);
 char *cg_installation_key(const char *path);
 void cg_refresh_catalog_file(Guard *,J *entry);
+bool cg_discovery_needed(Guard *,const J *);
 bool cg_follow_updates(const J *lease);
 void cg_catalog_observe(Guard *,const char *path);
 J *cg_process_catalog(void);
 char *cg_socket_path(J *);
 void cg_capture_event(J *);
 void cg_sample_owners(void);
+J *cg_windows_connections(void);
+J *cg_candidate(const J *catalog,const J *row);
+void cg_project_candidates(Guard *g,J *pending);
+bool cg_observation_id(const char *app,const J *row,char id[65]);
+bool cg_same_connection_group(const J *,const J *);
+J *cg_window_command(Guard *,const J *,double);
+DWORD WINAPI cg_monitor_thread(void *);
+bool cg_monitor_init(Guard *);
+J *cg_ui_connections(Guard *,uint64_t *);
+void cg_update_connections(Guard *);
 bool cg_prepare_owner_probe(const char *source_ip,unsigned port,unsigned seconds);
 void cg_stop_owner_probe(void);
 void cg_ring_reset(void);

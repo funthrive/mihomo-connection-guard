@@ -4,10 +4,16 @@
 
 [下载 Windows x64 便携版](https://github.com/funthrive/mihomo-connection-guard/releases/latest/download/Mihomo-Connection-Guard-win-x64.zip) · [版本与校验值](https://github.com/funthrive/mihomo-connection-guard/releases/latest) · [接入示例](example.yaml) · [反馈问题](https://github.com/funthrive/mihomo-connection-guard/issues)
 
+## 只看系统连接，无需 Mihomo
+
+解压后可双击 **Monitor.cmd**，或运行 `connection_prompt.exe --monitor`。只读窗口列出 TCP 连接和 UDP 本地绑定，支持按程序名、端口、地址和 PID 搜索。它不会改动路由或防火墙，不需要管理员权限，也不会加载订阅、许可目录或注册托盘。关闭窗口即退出。Windows 连接表可能遗漏短连接或受保护进程，无法单凭它判断出口和最终网站。
+
+## 需要阻断和放行
+
 适合已经在使用 **Mihomo 规则模式和 TUN** 的用户。非官方外置插件，简体中文界面，原生 Win32。便携版无需 Python、编译器或更换内核。只管理经过 Mihomo 且命中指定兜底规则的连接。
 
 > [!IMPORTANT]
-> **首次使用需要调整规则。** 未命中前序规则的连接会被拒绝。如果你希望陌生流量默认照常联网，请保留原配置。先备份并在副本上试用，远程维护时尤其要避免把自己断开。仅退出插件不会解除 Mihomo 的兜底拒绝。
+> **首次使用阻断功能需要调整规则。** 未命中前序规则的连接会被拒绝。如果你希望陌生流量默认照常联网，请保留原配置。先备份并在副本上试用，远程维护时尤其要避免把自己断开。仅退出插件不会解除 Mihomo 的兜底拒绝。
 
 ## 从这里开始
 
@@ -67,15 +73,21 @@ Get-FileHash .\Mihomo-Connection-Guard-win-x64.zip -Algorithm SHA256
 
 ### 4. 试一次放行与撤销
 
-找一个已受影响且你确认可信的应用，重试一次，回到「最近阻断」核对最新时间、应用、目标和端口。先选「仅此应用」和「仅当前目标」，点临时直连或临时代理。**回原应用重试**，确认功能恢复。再到「连接许可」撤销测试许可。已失败的请求不会自动重放。
+找一个已受影响且你确认可信的应用，重试一次，回到「最近阻断」核对最新时间、应用和目标。同一主机的多条连接可在下方单击切换端口和协议。先选「仅此应用」「仅当前」和「30 分钟」，再点「直连」或「代理」。**回原应用重试**，确认功能恢复。再到「连接许可」撤销测试许可。已失败的请求不会自动重放。
 
 | 操作 | 影响 |
 | --- | --- |
-| 临时 / 长期 | 临时 30 分钟，正常退出也会收回。长期偏好下次启用时重新核验 |
+| 行内快捷按钮 | 仅限已核实程序和单一端点，固定 30 分钟，不继承下方的长期、所有应用或父域设置。多端口记录请在下方选择。 |
+| 临时 / 长期 | 界面记住上次手选的时长。临时 30 分钟，正常退出也会收回。长期偏好下次启用时重新核验 |
 | Ctrl+D / Ctrl+P | 在最近阻断列表对已核实应用临时直连 / 代理，仅用于精确目标 |
-| 上级域名 | 包括所选域及子域，保留端口和协议。例如选择 example.org 会连带其他子站。IP 没有此选项 |
+| 上级域名 | 点父域按钮选择上级域名，或选「当前及子域」。左右箭头切换多级父域，详情会显示实际范围。保留端口和协议。例如选择 example.org 会连带其他子站。IP 没有此选项 |
+| 可选程序 | 只有进程名时，核对路径后可以手动选择唯一候选。点击时再次验证文件指纹。候选仅表示你指定的程序，无法证明旧连接的归属 |
 | 线索或未识别 | TCP 可点「重新识别」，15 秒内重试。进程名不能证明身份。仍不明时可按目标允许所有应用，注意共享 IP 影响范围 |
 | 应用设置 → 不参与阻断 | 保留前序分流。剩余连接按 cncidr 直连，其余由 Select 处理 |
+
+## 识别与占用
+
+托盘运行时优先核对已有许可、被阻断程序和可能的同一应用副本。打开「应用设置」后按批次核对其他运行中的程序。仅凭进程名不能自动放行，路径或指纹不符时需重新选择。系统连接仅在查看期间刷新，最多显示 1024 项，不写入阻断历史。
 
 ## 遇到问题
 
@@ -108,7 +120,7 @@ pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-binutils
 python build.py --test --out build-tests
 .\build-tests\guard-tests.exe
 python build.py
-Copy-Item .\Check.cmd .\build\
+Copy-Item .\Check.cmd, .\Monitor.cmd .\build\
 ~~~
 
 便携包对应源码见 [GitHub 版本页](https://github.com/funthrive/mihomo-connection-guard/releases)。公开版仅接受界面许可操作。cJSON 许可见 [vendor/LICENSE](vendor/LICENSE)。[Public Suffix List](https://publicsuffix.org/list/) 快照和生成表采用 MPL-2.0，更新快照后运行 python generate_suffixes.py 并重新构建。

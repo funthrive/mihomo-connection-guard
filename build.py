@@ -22,7 +22,7 @@ def main():
     flags = ['-std=c11', '-ffile-prefix-map='+str(ROOT)+'=.', '-O2', '-s', '-Wall', '-Wextra', '-Wformat=2',
              '-Werror=implicit-function-declaration', '-Werror=incompatible-pointer-types',
              '-Wno-misleading-indentation', '-fstack-protector-strong']
-    sources = ['util', 'identity', 'policy', 'network', 'publication', 'backend', 'ui_metrics']
+    sources = ['util', 'identity', 'recognition', 'monitor', 'policy', 'network', 'publication', 'backend', 'ui_metrics']
     if args.test:
         flags.append('-DCG_TESTING')
         sources += ['test_native']

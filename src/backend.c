@@ -189,7 +189,9 @@ static bool matching_target(const J *a,const J *b){
 static bool lease_covers_event(const J *lease,const J *event,const char *id){
     if(jb(lease,"unbound"))return matching_target(lease,event);
     if(!strcmp(js(lease,"id"),id))return true;
-    return matching_target(lease,event) && path_is_materialized(lease,js(event,"process_path"));
+    const char *path=js(event,"process_path");
+    return *path && matching_target(lease,event) &&
+        (path_is_materialized(lease,path) || (jb(lease,"suffix") && cg_same_path(path,js(lease,"process_path"))));
 }
 static void dismiss_target(Guard *g,const J *lease){
     for(J *row=g->pending->child,*next;row;row=next){
@@ -251,15 +253,19 @@ void cg_process_event(Guard *g,J *e){
         jstr(e,"process",cg_basename(js(e,"process")));
         if(!*js(e,"process_evidence"))jstr(e,"process_evidence","unresolved_or_ambiguous");
     }
-    char *lower=cg_lower(path?path:js(e,"process"));
-    if(!lower){free(path);cJSON_Delete(e);return;}
-    char port[16];snprintf(port,sizeof port,"%.0f",jn(e,"port",0));
-    const char *parts[]={lower,js(e,"host"),port,js(e,"network")};size_t bytes=3;for(unsigned i=0;i<4;i++)bytes+=strlen(parts[i]);char *scope=malloc(bytes+1);if(!scope){free(path);free(lower);cJSON_Delete(e);return;}
-    size_t offset=0;for(unsigned i=0;i<4;i++){size_t len=strlen(parts[i]);memcpy(scope+offset,parts[i],len);offset+=len;if(i<3)scope[offset++]=0;}
-    char id[65];bool hashed=cg_sha256(scope,offset,id);free(scope);free(lower);free(path);
+    char id[65];bool hashed=cg_observation_id(path?path:js(e,"process"),e,id);free(path);
     if(!hashed){cJSON_Delete(e);return;}id[24]=0;jstr(e,"id",id);
     if(jn(g->denials,id,0)>now || queued_before_grant(g,e,id,now)){cJSON_Delete(e);return;}
     J *old=find_id(g->pending,id);
+    /* One short, filtered burst on a missed named TCP observation. Leave
+       the explicit retry sampler available; do not run scans continuously. */
+    ULONGLONG tick=GetTickCount64();
+    if(!g->headless&&g->log_connected&&!g->stopping&&tick>=g->probe_after&&
+       !*js(e,"process_path")&&*js(e,"process")&&!strcmp(js(e,"network"),"TCP")&&
+       !strcmp(js(e,"process_evidence"),"socket_gone_or_owner_ambiguous")){
+        g->probe_after=tick+30000;
+        if(cg_prepare_owner_probe(js(e,"source_ip"),(unsigned)jn(e,"port",0),1))g->hint_probes++;
+    }
     double first=fmin(now,jn(old,"first_seen",now)),attempts=jn(old,"attempts",0)+1;
     if(old && jn(old,"last_seen",0)>now){
         jnum(old,"first_seen",first);jnum(old,"attempts",attempts);
@@ -297,6 +303,7 @@ bool cg_remove(Guard *g,const J *removed,const char *why,const char *evidence){
         }
     }g->state_dirty|=CG_DIRTY_HISTORY|CG_DIRTY_OUTCOMES;pending_bound(g);return closed;
 }
+static bool fresh_file(Guard *g,const J *entry){J *actual=cg_identity(g,js(entry,"process_path"),false),*observed=jg(entry,"executable_identity");return actual&&observed&&hex_id(js(observed,"sha256"),64)&&!strcmp(js(actual,"sha256"),js(observed,"sha256"));}
 static bool publish_grant(Guard *g,J *proposed,const J *lease){
     if(cJSON_GetArraySize(proposed)>CG_MAX_LEASES){cg_error(g,"permission_capacity_reached");return false;}
     if(strcmp(js(lease,"scope"),"application")){
@@ -323,7 +330,8 @@ static void set_control(Guard *g,bool enabled){
     char revision[33];cg_random(revision);J *v=cJSON_CreateObject();jnum(v,"version",1);jbool(v,"enabled",enabled);jstr(v,"revision",revision);jnum(v,"changed_at_epoch",cg_now());
     if(cg_root_save(g,L"link-control.json",v)){g->enabled=enabled;strcpy(g->revision,revision);}else cg_error(g,"control_state_write_failed");cJSON_Delete(v);
 }
-J *cg_user_command(Guard *g,const J *request,double now){
+static J *human_decision(Guard *g,const J *request,double now,bool from_window){
+    if(g->monitor_only)return answer_error("read_only_monitor");
     if(strcmp(js(request,"backend_instance"),g->instance))return answer_error("backend_instance_changed");
     const char *action=js(request,"action"),*id=js(request,"id");
     if(!strcmp(action,"SET_CONTROL")){
@@ -359,6 +367,14 @@ J *cg_user_command(Guard *g,const J *request,double now){
         J *r=answer_ok("application_exempted");jbool(r,"participates",false);jput(r,"fingerprint",jcopy(jg(lease,"application_identity")));return r;
     }
     J *entry=find_id(g->pending,id);if(!entry)return answer_error("blocked_connection_not_found");
+    if(jb(request,"quick")){
+        if(!from_window||!jb(entry,"can_allow")||jb(entry,"rejected_after_grant")||
+           (strcmp(action,"DIRECT")&&strcmp(action,"PROXY"))||jb(request,"remember")||
+           jg(request,"candidate_path")||jg(request,"candidate_sha256")||jg(request,"suffix_host")||
+           !hex_id(js(request,"expected_sha256"),64)||
+           strcmp(js(request,"expected_sha256"),js(jg(entry,"executable_identity"),"sha256"))||
+           !fresh_file(g,entry))return answer_error("observed_file_changed_or_unavailable");
+    }
     if(!strcmp(action,"IDENTIFY")){
         if(!g->enabled||!g->log_connected||g->stopping||!human_record_current(entry,now)||
            strcmp(js(entry,"network"),"TCP")||!cg_prepare_owner_probe(js(entry,"source_ip"),(unsigned)jn(entry,"port",0),15))
@@ -369,12 +385,19 @@ J *cg_user_command(Guard *g,const J *request,double now){
     bool target=!strcmp(action,"DIRECT_UNBOUND")||!strcmp(action,"PROXY_UNBOUND");
     if(!target&&strcmp(action,"DIRECT")&&strcmp(action,"PROXY"))return answer_error("unknown_action");
     bool remember=jb(request,"remember");
+    bool chosen=jg(request,"candidate_path")!=NULL||jg(request,"candidate_sha256")!=NULL;
+    if(chosen){
+        /* Manual program selection is a new scoped preference. Never
+           backfill the socket, never let files or agents attest to it. */
+        if(!from_window||target||!target_pending_available(g,entry,now)||!cg_candidate(g->catalog,entry))
+            return answer_error("candidate_changed");
+    }
     const char *route=(!strcmp(action,"PROXY")||!strcmp(action,"PROXY_UNBOUND"))?"PROXY":"DIRECT";
     if(target){
         if(!target_pending_available(g,entry,now))return answer_error("target_only_scope_no_longer_available");
     }else{
         if(pending_covered(g,entry,g->publication.verified))return answer_error("already_covered_by_application");
-        if(jn(g->denials,id,0)>now||!jb(entry,"can_allow")||!human_record_current(entry,now))
+        if(jn(g->denials,id,0)>now||(!chosen&&!jb(entry,"can_allow"))||!human_record_current(entry,now))
             return answer_error("retry_application_to_observe_fresh_connection");
     }
     const char *suffix=js(request,"suffix_host");
@@ -406,10 +429,28 @@ J *cg_user_command(Guard *g,const J *request,double now){
             jstr(lease,"id",js(old,"id"));
         }
     }else{
-        const char *path=js(entry,"process_path");J *actual=cg_identity(g,path,false);
-        if(!cg_path_identity_matches(jg(entry,"executable_identity"),path,actual,path))
-            return answer_error("observed_file_changed_or_unavailable");
-        lease=jcopy(entry);jbool(lease,"unbound",false);
+        const char *path=js(chosen?request:entry,chosen?"candidate_path":"process_path");
+        J *candidate=chosen?cg_candidate(g->catalog,entry):NULL;
+        if(chosen&&(!candidate||strcmp(path,js(candidate,"process_path"))||
+           !hex_id(js(request,"candidate_sha256"),64)||
+           strcmp(js(request,"candidate_sha256"),js(jg(candidate,"fingerprint"),"sha256"))))
+            return answer_error("candidate_changed");
+        J *actual=cg_identity(g,path,chosen);
+        if(chosen){
+            if(!actual||strcmp(js(request,"candidate_sha256"),js(actual,"sha256"))||
+               !cg_candidate(g->catalog,entry))return answer_error("candidate_changed");
+            char key[65];if(!cg_observation_id(path,entry,key))return answer_error("invalid_application");
+            lease=cJSON_CreateObject();
+            jstr(lease,"id",key);jstr(lease,"process_path",path);jstr(lease,"process",cg_basename(path));
+            jstr(lease,"host",js(entry,"host"));jnum(lease,"port",jn(entry,"port",0));
+            jstr(lease,"network",js(entry,"network"));jstr(lease,"target_kind",js(entry,"target_kind"));
+            jstr(lease,"process_evidence","user_selected_program");
+        }else{
+            if(!cg_path_identity_matches(jg(entry,"executable_identity"),path,actual,path))
+                return answer_error("observed_file_changed_or_unavailable");
+            lease=jcopy(entry);
+        }
+        jbool(lease,"unbound",false);
         jput(lease,"executable_identity",jcopy(actual));
         if(remember)jbool(lease,"follow_updates",true);
         if(*suffix){
@@ -424,6 +465,7 @@ J *cg_user_command(Guard *g,const J *request,double now){
     jstr(lease,"source","user");jstr(lease,"action",route);
     jnum(lease,"granted_at",now);jbool(lease,"persistent",remember);jnum(lease,"expires",remember?CG_FOREVER:now+1800);
     const char *permission=js(lease,"id");J *previous=find_id(g->leases,permission);
+    if(previous&&(chosen||jb(request,"quick"))){cJSON_Delete(lease);return answer_error("existing_permission_must_be_revoked_first");}
     if(previous&&(jb(previous,"unbound")!=target || !matching_target(previous,lease) ||
        !strcmp(js(previous,"source"),"agent") || (target&&
        (jb(previous,"persistent")||strcmp(js(previous,"action"),route))))){
@@ -432,12 +474,32 @@ J *cg_user_command(Guard *g,const J *request,double now){
     J *proposed=cJSON_CreateArray();for(J *e=g->leases->child;e;e=e->next)if(e!=previous)cJSON_AddItemToArray(proposed,jcopy(e));cJSON_AddItemToArray(proposed,lease);
     if(!publish_grant(g,proposed,lease)){cJSON_Delete(proposed);return answer_error(g->error);}
     cJSON_Delete(g->leases);g->leases=proposed;
-    if(target)dismiss_target(g,lease);else dismiss_pending(g,id);
+    if(target)dismiss_target(g,lease);
+    else if(chosen)delete_id(g->pending,id);
+    else{
+        dismiss_pending(g,id);
+        /* A suffix grant has its own ID. Clear only verified observations
+           covered by this process, protocol, port and DNS label boundary. */
+        if(jb(lease,"suffix"))for(J *row=g->pending->child,*next;row;row=next){
+            next=row->next;
+            if(lease_covers_event(lease,row,js(row,"id")) &&
+               cg_path_identity_matches(jg(lease,"executable_identity"),js(lease,"process_path"),
+                                        jg(row,"executable_identity"),js(row,"process_path"))){
+                cJSON_DetachItemViaPointer(g->pending,row);cJSON_Delete(row);
+            }
+        }
+    }
     g->state_dirty|=CG_DIRTY_LEASES|CG_DIRTY_HISTORY;
     cg_audit(g,target?"human_unbound_exception":"human_connection_exception",lease,NULL);
-    J *r=answer_ok(target&&remember?"persistent_target_applied":target?"unbound_exception_applied":"connection_exception_applied");jstr(r,"permission_id",permission);return r;
+    J *r=answer_ok(chosen?"manual_program_applied":target&&remember?"persistent_target_applied":target?"unbound_exception_applied":"connection_exception_applied");jstr(r,"permission_id",permission);return r;
 }
 
+J *cg_user_command(Guard *g,const J *request,double now){
+    return human_decision(g,request,now,false);
+}
+J *cg_window_command(Guard *g,const J *request,double now){
+    return human_decision(g,request,now,true);
+}
 static bool persistent_save(Guard *g){
     J *remembered=cJSON_CreateArray();for(J *e=g->leases->child;e;e=e->next)if(jb(e,"persistent")&&strcmp(js(e,"source"),"agent"))cJSON_AddItemToArray(remembered,jcopy(e));
     bool ok=cg_root_save(g,L"remembered-permissions.json",remembered);cJSON_Delete(remembered);return ok;
@@ -509,10 +571,63 @@ static void catalog_scan(Guard *g){
         jbool(entry,"running",true);if(count<CG_MAX_APPS)count++;
     }
     cJSON_Delete(paths);
-    /* New identities are resolved in small batches; idle process discovery must
-       not monopolize the worker or postpone agent expiry under a large catalog. */
-    ULONGLONG started=GetTickCount64();unsigned resolved=0;
-    for(J *e=g->catalog->child;e&&resolved<3&&GetTickCount64()-started<120;e=e->next)if(jb(e,"running")&&!jg(e,"fingerprint")&&cg_now()-jn(e,"last_attempt",0)>=60){jnum(e,"last_attempt",cg_now());g->state_dirty|=CG_DIRTY_CATALOG;cg_identity(g,js(e,"process_path"),false);resolved++;}
+    /* First resolve a bounded number of named observations from catalog
+       paths. Do not turn a log-provided name into a filesystem path. */
+    unsigned looked=0;ULONGLONG began=GetTickCount64();
+    for(J *r=g->pending->child;r&&looked<2&&GetTickCount64()-began<80;r=r->next){
+        if(*js(r,"process_path")||!*js(r,"process"))continue;
+        for(J *e=g->catalog->child;e&&looked<2;e=e->next){
+            const char *path=js(e,"process_path");
+            if(!cg_same_path(js(r,"process"),cg_basename(path))||
+               jg(e,"fingerprint")||cg_now()-jn(e,"last_attempt",0)<90)continue;
+            looked++;jnum(e,"last_attempt",cg_now());
+            wchar_t drive[4]={(wchar_t)(unsigned char)path[0],L':',L'\\',0};
+            if(GetDriveTypeW(drive)!=DRIVE_FIXED)continue;
+            if(!cg_has_executable(path)){
+                wchar_t *w=cg_wide(path);
+                if(w&&GetFileAttributesW(w)==INVALID_FILE_ATTRIBUTES){
+                    DWORD err=GetLastError();
+                    if(err==ERROR_FILE_NOT_FOUND||err==ERROR_PATH_NOT_FOUND)jbool(e,"missing",true);
+                }
+                free(w);
+            }else cg_identity(g,path,false);
+            g->state_dirty|=CG_DIRTY_CATALOG;
+        }
+    }
+    /* Avoid retaining dead build directories indefinitely at capacity.
+       Mark a few inactive rows each scan; only admission replaces them. */
+    if(count==CG_MAX_APPS){
+        for(unsigned i=0;i<4;i++){
+            unsigned slot=g->cold_cursor++%count;
+            J *e=cJSON_GetArrayItem(g->catalog,(int)slot);
+            if(!e||jb(e,"running")||jg(e,"fingerprint")||jb(e,"missing")||jb(e,"tracking_review"))continue;
+            wchar_t *w=cg_wide(js(e,"process_path"));
+            if(w&&wcslen(w)>3){
+                wchar_t drive[4]={w[0],L':',L'\\',0};
+                if(GetDriveTypeW(drive)==DRIVE_FIXED&&GetFileAttributesW(w)==INVALID_FILE_ATTRIBUTES){
+                    DWORD error=GetLastError();
+                    if(error==ERROR_FILE_NOT_FOUND||error==ERROR_PATH_NOT_FOUND){jbool(e,"missing",true);g->view_dirty|=CG_DIRTY_CATALOG;}
+                }
+            }
+            free(w);
+        }
+    }
+    /* A tray-only session needs strong identity on demand and on paths
+       that might match existing policies. Rotate a bounded set of cheap
+       prechecks. Do not suppress later checks when the app view opens. */
+    ULONGLONG started=GetTickCount64();unsigned resolved=0,screened=0;
+    count=0;
+    for(J *e=g->catalog->child;e&&count<CG_MAX_APPS;e=e->next)
+        if(jb(e,"running")&&!jg(e,"fingerprint"))entries[count++]=e;
+    for(unsigned n=0;n<count&&resolved<3&&screened<16&&GetTickCount64()-started<120;n++){
+        g->discovery_cursor%=count;
+        J *e=entries[g->discovery_cursor++];
+        if(cg_now()-jn(e,"last_attempt",0)<60)continue;
+        screened++;g->discovery_checks++;
+        if(!cg_discovery_needed(g,e))continue;
+        jnum(e,"last_attempt",cg_now());g->state_dirty|=CG_DIRTY_CATALOG;
+        cg_identity(g,js(e,"process_path"),false);resolved++;g->discovery_hashes++;
+    }
     /* Running programs can update in place. Rotate a bounded number of cheap
        file-stamp checks; file contents are read only after a change. */
     count=0;
@@ -548,6 +663,12 @@ static J *installation_group(AppMember members[],unsigned count,const AppMember 
 static J *applications(Guard *g){
     J *apps=cJSON_CreateArray();AppMember members[CG_MAX_APPS];unsigned count=0;
     for(J *e=g->catalog->child;e&&count<CG_MAX_APPS;e=e->next){
+        if(jb(e,"missing")&&!jb(e,"running")&&!jg(e,"fingerprint")&&!jb(e,"tracking_review")){
+            bool keep=false;
+            for(J *r=g->pending->child;r&&!keep;r=r->next)keep=cg_same_path(js(r,"process_path"),js(e,"process_path"));
+            for(J *r=g->leases->child;r&&!keep;r=r->next)keep=cg_same_path(js(r,"process_path"),js(e,"process_path"));
+            if(!keep)continue;
+        }
         const char *install=display_installation(e);
         if(*install)members[count++]=(AppMember){e,NULL,install};
     }
@@ -603,7 +724,7 @@ static J *applications(Guard *g){
         for(J *lease=g->leases->child;lease;lease=lease->next)if(same_application(lease,path,fp)){
             jbool(app,"participates",false);jbool(app,"applied",cg_lease_applied(g,lease));jstr(app,"permission_id",js(lease,"id"));
         }
-        jstr(app,"identity_status",jb(app,"tracking_review")?"安装位置相同，文件已变更":!fp?"安装位置线索，文件待核实":
+        jstr(app,"identity_status",jb(app,"tracking_review")?"安装位置相同，文件已变更":!fp?(jb(app,"running")?"运行中 · 按需核验":"安装位置线索，文件待核实"):
             !strcmp(js(fp,"kind"),"signed_product")?"已核实签名和产品组件":"已核实文件内容");
         cJSON_DeleteItemFromObjectCaseSensitive(app,"display_rank");cJSON_DeleteItemFromObjectCaseSensitive(app,"display_recency");
         cJSON_DeleteItemFromObjectCaseSensitive(app,"display_content");
@@ -652,9 +773,42 @@ static bool view_refresh(Guard *g,bool stopped,bool ready,bool verified,double n
         jbool(row,"can_allow_target",ready && target_pending_base(g,e,now));
         cJSON_AddItemToArray(pending,row);
     }
-    project_pending(pending);jput(data,"pending",pending);
+    project_pending(pending);cg_project_candidates(g,pending);
+    for(J *row=pending->child;row;row=row->next){
+        if(*js(row,"display_parent_id")||!jb(row,"rejected_after_grant"))continue;
+        bool found=false;
+        for(J *lease=g->leases->child;lease;lease=lease->next){
+            if(!lease_covers_event(lease,row,js(row,"id"))||cg_deadline(lease)<=now)continue;
+            const char *route=!strcmp(js(lease,"action"),"PROXY")?"代理":"直连";
+            char why[400];
+            snprintf(why,sizeof why,"%s · %s · %s",route,jb(lease,"unbound")?"所有应用":"指定应用",
+                cg_lease_applied(g,lease)?"已加载，请检查前置拒绝规则和实际进程。":"未生效，请核对文件是否已变更及规则状态。");
+            jstr(row,"retry_reason",why);found=true;break;
+        }
+        if(!found)jstr(row,"retry_reason","原许可已到期、撤销，或当前路径已不再匹配。");
+    }
+    jput(data,"pending",pending);
     J *permissions=cJSON_CreateArray(),*configured=cJSON_CreateArray();
-    for(J *e=g->leases->child;e;e=e->next){J *v=public_lease(e);bool applied=!stopped&&cg_lease_applied(g,e);jbool(v,"applied",applied);jstr(v,"application_status",applied?"已由核心确认生效":!g->enabled?"许可控制已暂停":"已保存，尚未确认生效；请检查应用文件和后台状态");if(applied)cJSON_AddItemToArray(permissions,jcopy(v));cJSON_AddItemToArray(configured,v);}
+    for(J *e=g->leases->child;e;e=e->next){
+        J *v=public_lease(e);bool applied=!stopped&&cg_lease_applied(g,e);
+        jbool(v,"applied",applied);
+        const char *status=applied?"已由核心确认生效":!g->enabled?"许可控制已暂停":"等待核心确认";
+        if(!applied&&g->enabled&&verified&&!jb(e,"unbound")){
+            const char *path=js(e,"process_path");
+            const J *fp=jg(e,!strcmp(js(e,"scope"),"application")?"application_identity":"executable_identity");
+            for(J *app=g->catalog->child;app;app=app->next){
+                if(!cg_same_path(path,js(app,"process_path")))continue;
+                J *actual=jg(app,"fingerprint");
+                if(!actual&&cJSON_IsFalse(jg(app,"available")))status="程序文件不可读或已移除";
+                else if(fp&&actual&&!cg_path_identity_matches(fp,path,actual,path))status="文件身份已变更，请核实新版";
+                else if(!jg(e,"materialized_paths")||!jg(e,"materialized_paths")->child)status="未找到匹配的程序版本";
+                break;
+            }
+        }
+        jstr(v,"application_status",status);
+        if(applied)cJSON_AddItemToArray(permissions,jcopy(v));
+        cJSON_AddItemToArray(configured,v);
+    }
     jput(data,"permissions",permissions);jput(data,"configured_permissions",configured);jput(data,"applications",applications(g));
     char *json[4]={0};bool valid=key&&data;
     for(unsigned i=0;i<4;i++){json[i]=cJSON_PrintUnformatted(jg(data,view_names[i]));if(!json[i])valid=false;}
@@ -676,12 +830,14 @@ bool cg_snapshot_update(Guard *g,bool stopped){
     jnum(s,"retry_capture_version",1);
     jnum(s,"version",3);jnum(s,"pid",g->pid);jnum(s,"heartbeat",now);jstr(s,"runtime","native-c-win32");jstr(s,"runtime_version",CG_VERSION);jstr(s,"backend_instance",g->instance);jfiletime(s,"backend_created_filetime",g->created_filetime);jstr(s,"control_revision",g->revision);jbool(s,"enabled",g->enabled);jbool(s,"stopped",stopped);jput(s,"core_health",health);
     J *link=cJSON_CreateObject();jbool(link,"verified",ui&&!stopped);jnum(link,"ui_pid",g->pid);jstr(link,"ui_instance",g->instance);jbool(link,"single_process",true);jput(s,"ui_link",link);
-    jstr(s,"interaction_mode","quiet_on_demand");jbool(s,"automatic_notifications",false);jnum(s,"policy_view_version",4);jnum(s,"application_management_version",5);jnum(s,"application_fingerprint_version",2);jnum(s,"routing_hardening_version",1);jnum(s,"agent_access_version",1);jstr(s,"agent_access_error",g->agent_error);jnum(s,"agent_pending_closures",cJSON_GetArraySize(g->closures));jstr(s,"last_error_type",g->error);jbool(s,"unknown_connections_are_blocked",jb(jg(health,"checks"),"unknown_reject"));
+    jstr(s,"interaction_mode","quiet_on_demand");jbool(s,"automatic_notifications",false);jnum(s,"policy_view_version",4);jnum(s,"application_management_version",5);jnum(s,"application_fingerprint_version",2);jnum(s,"routing_hardening_version",1);jnum(s,"agent_access_version",1);jstr(s,"agent_access_error",g->agent_error);jnum(s,"agent_pending_closures",cJSON_GetArraySize(g->closures));jstr(s,"last_error_type",g->error);jbool(s,"unknown_connections_are_blocked",!stopped&&fresh&&jb(jg(health,"checks"),"mode_rule")&&
+        jb(jg(health,"checks"),"unknown_reject")&&jb(jg(health,"checks"),"final_rule_unknown")&&
+        jb(jg(health,"checks"),"unknown_fallback_unshadowed"));
     J *retired=NULL;if(!view_refresh(g,stopped,ready,verified,now,&retired)){cJSON_Delete(s);return false;}
     jnum(s,"view_revision",(double)g->view.revision);
     if(g->last_application_result)jput(s,"last_application_result",jcopy(g->last_application_result));if(g->last_command_result)jput(s,"last_command_result",jcopy(g->last_command_result));
     if(g->user_command_result)jput(s,"user_command_result",jcopy(g->user_command_result));
-    J *work=cJSON_CreateObject();jnum(work,"rule_builds",(double)g->rule_builds);jnum(work,"identity_probes",(double)g->identity_probes);jnum(work,"identity_reuses",(double)g->identity_reuses);jnum(work,"config_reads",(double)g->config_reads);jnum(work,"config_reuses",(double)g->config_reuses);jnum(work,"state_saves",(double)g->state_saves);jnum(work,"pending_state_flags",g->state_dirty);jnum(work,"controller_requests",(double)g->controller_requests);jnum(work,"controller_sessions",(double)g->controller_sessions);jput(s,"work_counters",work);
+    J *work=cJSON_CreateObject();jnum(work,"hint_probes",g->hint_probes);jnum(work,"discovery_checks",(double)g->discovery_checks);jnum(work,"discovery_hashes",(double)g->discovery_hashes);jnum(work,"rule_builds",(double)g->rule_builds);jnum(work,"identity_probes",(double)g->identity_probes);jnum(work,"identity_reuses",(double)g->identity_reuses);jnum(work,"config_reads",(double)g->config_reads);jnum(work,"config_reuses",(double)g->config_reuses);jnum(work,"state_saves",(double)g->state_saves);jnum(work,"pending_state_flags",g->state_dirty);jnum(work,"controller_requests",(double)g->controller_requests);jnum(work,"controller_sessions",(double)g->controller_sessions);jput(s,"work_counters",work);
     jnum(work,"view_builds",(double)g->view_builds);jnum(work,"view_reuses",(double)g->view_reuses);jnum(work,"snapshot_writes",(double)g->snapshot_writes);
     /* Keep the existing complete, atomic MCP state file and fresh heartbeat.
        Only its small metadata is rebuilt; self-serialized list JSON is reused.
@@ -717,8 +873,7 @@ bool cg_backend_init(Guard *g,const wchar_t *root,const wchar_t *resume){
     InitializeCriticalSection(&g->queue_lock);InitializeSRWLock(&g->snapshot_lock);InitializeSRWLock(&g->config_lock);InitializeSRWLock(&g->websocket_lock);
     g->stop=CreateEventW(NULL,TRUE,FALSE,NULL);g->wake=CreateEventW(NULL,FALSE,FALSE,NULL);if(!g->stop||!g->wake)return false;
     if(!GetFullPathNameW(root,CG_PATH,g->root,NULL)||!cg_mkdir(g->root))return false;
-    const wchar_t *folders[]={L"prompt-decisions",L"agent-requests",L"agent-replies"};wchar_t path[CG_PATH];
-    for(unsigned i=0;i<3;i++){cg_join(path,g->root,folders[i]);if(!cg_mkdir(path)||(GetFileAttributesW(path)&FILE_ATTRIBUTE_REPARSE_POINT))return false;}
+    wchar_t path[CG_PATH];
     cg_join(path,g->root,L"prompt.lock");g->lock=CreateFileW(path,GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);OVERLAPPED overlap={0};
     if(g->lock==INVALID_HANDLE_VALUE||!LockFileEx(g->lock,LOCKFILE_EXCLUSIVE_LOCK|LOCKFILE_FAIL_IMMEDIATELY,0,1,0,&overlap)){cg_error(g,"backend_already_running");return false;}
     g->pid=GetCurrentProcessId();FILETIME created,exit,kernel,user;if(!GetProcessTimes(GetCurrentProcess(),&created,&exit,&kernel,&user))return false;g->created_filetime=cg_filetime(created);cg_random(g->instance);
@@ -764,6 +919,8 @@ bool cg_backend_init(Guard *g,const wchar_t *root,const wchar_t *resume){
 }
 DWORD WINAPI cg_backend_thread(void *opaque){
     Guard *g=opaque;g->logs=CreateThread(NULL,0,cg_log_thread,g,0,NULL);bool initial=true;
+    ULONGLONG last_reconcile=0;
+    bool last_enabled=false,last_ui=false;char reviewed_digest[65]={0};
     while(WaitForSingleObject(g->stop,0)!=WAIT_OBJECT_0){
         ULONGLONG tick=GetTickCount64();control_read(g);bool config=cg_load_config(g);
         /* A tray-only snapshot intentionally lacks Select details. Supply
@@ -775,17 +932,31 @@ DWORD WINAPI cg_backend_thread(void *opaque){
             cJSON_Delete(g->health);g->health=cg_verify_core(g);g->last_health=GetTickCount64();
             if(first_preview)g->last_snapshot=0;
         }
+        cg_update_connections(g);
         /* Keep the owner ring fresh so fast-dying rejected connections stay attributable. */
         if(tick-g->last_owner_sample>=250){cg_sample_owners();g->last_owner_sample=tick;}
-        if(!config){J *empty=cJSON_CreateArray();cg_publish(g,empty,false);cJSON_Delete(empty);cg_error(g,"configuration_not_reviewed_fail_closed");}
-        else if(cg_publish(g,g->leases,initial))g->error[0]=0;
+        if(!config){reviewed_digest[0]=0;J *empty=cJSON_CreateArray();cg_publish(g,empty,false);cJSON_Delete(empty);cg_error(g,"configuration_not_reviewed_fail_closed");}
+        else{
+            /* Never stretch the original idle loop (500 ms). Coalesce
+               repeated log/GUI wakes only. Publish/revoke commands, expiry,
+               UI liveness and profile changes bypass throttling. */
+            ULONGLONG now=GetTickCount64();
+            bool active_ui=g->ui_ready&&now-(ULONGLONG)InterlockedCompareExchange64(&g->ui_tick,0,0)<8000;
+            if(initial||!g->publication.verified||*g->error||now-last_reconcile>=500||
+               last_enabled!=g->enabled||last_ui!=active_ui||strcmp(reviewed_digest,g->config.digest)){
+                if(cg_publish(g,g->leases,initial)){
+                    last_reconcile=now;last_enabled=g->enabled;last_ui=active_ui;
+                    strcpy(reviewed_digest,g->config.digest);g->error[0]=0;
+                }
+            }
+        }
         cg_expire(g);
         for(unsigned count=0;count<32;count++){
             char *message=cg_pop(g);if(!message)break;
             if(message[0]==0x1e)cg_process_event(g,jparse(message+1,strlen(message+1)));
             else if(message[0]=='{'){
                 J *request=jparse(message,strlen(message));
-                J *result=request?cg_user_command(g,request,cg_now()):answer_error("invalid_local_command");
+                J *result=request?cg_window_command(g,request,cg_now()):answer_error("invalid_local_command");
                 bool saved=cg_flush_state(g,false);
                 if(!saved&&jb(result,"ok"))jstr(result,"status","state_save_pending");
                 record_result(g,request,result);
@@ -816,7 +987,7 @@ DWORD WINAPI cg_backend_thread(void *opaque){
     if(g->logs)WaitForSingleObject(g->logs,INFINITE);cg_snapshot_update(g,true);if(g->window)PostMessageW(g->window,WM_APP+42,0,0);return 0;
 }
 void cg_backend_destroy(Guard *g){
-    if(g){cg_stop_owner_probe();cJSON_Delete(g->user_command_result);cJSON_Delete(g->uncatalogued_identity);}
+    if(g){cJSON_Delete(g->socket_view);cg_stop_owner_probe();cJSON_Delete(g->user_command_result);cJSON_Delete(g->uncatalogued_identity);}
     if(!g)return;cg_http_close(g);cg_publication_free(&g->publication);cJSON_Delete(g->leases);cJSON_Delete(g->pending);cJSON_Delete(g->catalog);cJSON_Delete(g->outcomes);cJSON_Delete(g->health);cJSON_Delete(g->closures);cJSON_Delete(g->denials);cJSON_Delete(g->snapshot);cJSON_Delete(g->view.data);cJSON_Delete(g->view.key);for(unsigned i=0;i<4;i++)cJSON_free(g->view.json[i]);cJSON_Delete(g->last_application_result);cJSON_Delete(g->last_command_result);cJSON_Delete(g->ui_status);
     char *s;while((s=cg_pop(g))!=NULL)free(s);if(g->lock&&g->lock!=INVALID_HANDLE_VALUE)CloseHandle(g->lock);if(g->logs)CloseHandle(g->logs);if(g->worker)CloseHandle(g->worker);if(g->wake)CloseHandle(g->wake);if(g->stop)CloseHandle(g->stop);DeleteCriticalSection(&g->queue_lock);SecureZeroMemory(g->config.authorization,sizeof g->config.authorization);
 }
